@@ -18,3 +18,6 @@ windows/src/HNU-Portal.bat
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 排查工具的运行时日志
+windows/tools/ipv6-doctor.log

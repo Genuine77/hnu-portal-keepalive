@@ -45,6 +45,10 @@
 #   此前每次重启后缓存都是空的，v1.0.4 的"缓存优先"在开机第一轮完全失效，
 #   只能退回解析域名；若此时 DNS 恰被代理软件劫持，就会一直登不上。升级时自动搬运旧缓存。
 #
+# v1.10.0 变更（版本号对齐 Windows 端）:
+#   Linux 端本版无功能变更（IPv6 连通性巡检/自动固定默认路由为 Windows 端特性；
+#   Linux 侧虚拟机已由 NetworkManager dispatcher 固定走 VRRP 网关）。
+#
 # v1.0.7 变更（与 Windows 端同源）:
 #   修三处在代理软件 TUN（虚拟网卡）模式下会失效的地方：
 #   1. 门户地址缓存验不过时不再删除。原来验不过就 rm，一旦 DNS 同时被劫持成
@@ -58,7 +62,7 @@
 
 set -u
 
-VERSION='1.0.7'
+VERSION='1.10.0'
 
 PORTAL_HOST='web.hnu.edu.cn'
 PORTAL_PORT='801'

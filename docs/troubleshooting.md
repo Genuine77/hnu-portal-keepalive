@@ -155,6 +155,37 @@ sudo bash HNU-Portal.sh selftest
 
 脚本选的是"能把数据包发到校园网的那张网卡"，不是按网卡名写死的。多网卡机器上若识别错了，说明出口走的路由不是预期的，检查 `ip route` 和网络配置。
 
+## Windows：IPv6 时通时不通 / 有些 IPv6 站点打不开 / Tailscale 打洞变成中继
+
+**先看日志有没有 `IPV6` 行**（v1.10.0 新增）：
+
+```powershell
+Select-String -Path C:\ProgramData\HNU-Portal\keepalive.log -Pattern ' IPV6 ' | Select-Object -Last 10
+```
+
+常见是这三种：
+
+- `IPV6 FIX`：检测到部分 IPv6 目标不通，已自动把 `::/0` 默认路由固定到可达网关（VRRP，metric 10，持久化），复测恢复；
+- `IPV6 DOWN`：默认路由已在好网关仍全不通 → 大概率是校园网 IPv6 出口整体故障，本机无法修，等恢复；只记一次不刷屏；
+- `IPV6 WARN`：已尝试固定路由但仍有目标不通，把日志发给网络中心排查。
+
+**原因**：校园网会同时下发两个 IPv6 默认网关——VRRP 虚拟网关 `fe80::200:5eff:fe00:102`（MAC `00-00-5E-00-01-02`，正常）和物理网关 `fe80::1c:da46:c41:2`（MAC `8C-1C-DA-46-0C-41`，转发面时好时坏）。两者 metric 相同时 Windows 按**目的地址哈希**分流，约一半目标落到坏网关。Tailscale 打洞失败（直连变 DERP 中继）也是这个原因：发往对端的包被分到坏网关，单向不通。
+
+**手动排查**：
+
+```powershell
+# 各目标的实际选路（出现两个不同 NextHop 就是分流了）
+foreach ($d in '2400:3200::1','2001:4860:4860::8888','2606:4700:4700::1111') {
+    (Find-NetRoute -RemoteIPAddress $d | Select-Object -Last 1).NextHop
+}
+# 默认路由（正常应有一条 metric 10 指向 fe80::200:5eff:fe00:102）
+netsh interface ipv6 show route | Select-String '::/0'
+```
+
+也可用 `windows/tools/ipv6-doctor.bat`：选 `1` 只体检（看第 4 层“路由”是否报“按目的地址哈希分流”、第 6 层“多目标裸连”是否部分可达）；选 `2` 会自动按 L0 固定路由。
+
+**注意**：接口的 `IgnoreDefaultRoutes=Enabled` 在本机实测会连静态默认路由一起忽略（除更具体前缀外全部不可达），不要用它，保持 `Disabled`。另外 Windows 网络面板的“无 Internet 访问权限”对 IPv6 不准确（NCSI 只测 IPv4，`msftconnecttest` 没有 AAAA），以实际探测为准。
+
 ## 密码里带特殊字符
 
 `$ & % ! " '` 这些字符在命令行里有特殊含义。**不要手工拼命令去写密码文件**，用菜单 `2` 录入（内部不会解释特殊字符）。

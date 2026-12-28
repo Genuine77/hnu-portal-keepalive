@@ -1,5 +1,37 @@
 # 更新记录
 
+## v1.10.0 — 2026-12-28
+
+Windows 端新增 IPv6 连通性巡检与自动固定默认路由；同步更新排查工具 `ipv6-doctor` 至 v2.0。
+
+**背景（2026-12-28 排查结论）**
+
+- 校园网 IPv6 会同时收到两个 RA 默认网关：VRRP 虚拟网关 `fe80::200:5eff:fe00:102`（MAC `00-00-5E-00-01-02`，正常）和物理网关 `fe80::1c:da46:c41:2`（MAC `8C-1C-DA-46-0C-41`，转发面时好时坏/常坏）。
+- 两条默认路由 metric 相同时，Windows 按**目的地址哈希**分流，约一半目标落到坏网关。当天表现为 Tailscale 到 NAS 打洞失败（服务器→NAS 单向丢包，退回 DERP 中继约 500ms）；此前多次“IPv6 时通时不通、部分站点打不开”同源。
+- 对策：把 `::/0` 持久化固定到可达网关（VRRP 虚拟网关，metric 10，`store=persistent`），压过 RA 给的 256；实测 RA 刷新后仍保持，重启后依然生效。
+- 两个坑：① 接口 `IgnoreDefaultRoutes=Enabled` 在本机实测会把静态默认路由也一并忽略（除更具体前缀外全部不可达），不能靠它；② 网络面板的“无 Internet 访问权限”是 NCSI 只探测 IPv4（`msftconnecttest` 无 AAAA）造成的显示假象。
+- 另外：Windows 上长期运行的浏览器会记住“IPv6 不可用”（网络恢复后仍走 IPv4），重启浏览器即可——旧版已检测，本版不改。
+
+**Windows 端（keepalive.ps1）**
+
+- 每次运行顺带做 IPv6 巡检：纯 .NET 并发探测 3 个固定目标 TCP/53（`2400:3200::1`、`2001:4860:4860::8888`、`2606:4700:4700::1111`，覆盖不同哈希桶，不依赖 DNS/代理）；
+- 全部可达：静默（正常时日志仍为空）；
+- 部分可达或全部不通：自动把 `::/0` 持久化固定到可达网关（优先 VRRP 虚拟网关，metric 10，`store=persistent`），写 `IPV6 FIX` / `IPV6 WARN` / `IPV6 DOWN` 日志后按原流程继续；
+- 默认路由已在好网关仍不通（上游出口故障）：只记一次 `IPV6 DOWN`，不重复折腾；
+- 发现 `IgnoreDefaultRoutes=Enabled` 会自动改回 `Disabled`；
+- `-Diag` 新增 IPv6 网卡/全局地址/默认网关/默认路由/IgnoreDefaultRoutes/出网探测 输出。
+
+**工具（windows/tools/ipv6-doctor.ps1 升至 v2.0）**
+
+- 第 4 层新增：多默认网关/坏网关识别（网关 MAC、ping 可达性）、按测试目标逐一选路（`Find-NetRoute`）识别“按目的地址哈希分流”、`IgnoreDefaultRoutes` 告警；
+- 第 6 层新增：多目标裸 TCP 探测（不依赖 DNS），识别“部分目标通”；
+- 新增 **L0 修复**：把 IPv6 默认路由固定到可达网关（只动 `::/0`，不中断连接）；
+- 新增面板 NCSI 状态说明（仅 INFO，不作为判据）；修复后复检会同时要求路由不再分流。
+
+**Linux 端**
+
+- 版本号对齐 v1.10.0，无功能变更（虚拟机上的 IPv6 已由 NetworkManager dispatcher 固定走 VRRP 网关）。
+
 ## v1.0.7 — 2026-11-09
 
 修复「开着代理软件的 TUN 模式时无法重新认证」，Windows 与 Linux 两端都已处理。

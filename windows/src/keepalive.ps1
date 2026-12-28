@@ -56,6 +56,17 @@
 #        缓存验不过时不再删除——删除会让下一轮连候选地址都没有，彻底失去自愈能力。
 #     4. 探针不可信时不再据 204 直接退出，改为向门户试探一次：门户回"已在线"即收工。
 #     5. 检测到隧道时跳过网卡重启（NCSI 唤醒），避免打断用户正在用的代理/隧道。
+#
+# v9 变更（IPv6 连通性巡检，发布版 v1.10.0）：
+#   每次运行顺带用纯 .NET 探测 3 个固定 IPv6 目标（TCP 53，不依赖 DNS/代理，分布在不同的
+#   “目的地址哈希桶”）。正常时完全静默；发现“部分目标通/全部不通”时，自动把 ::/0 默认
+#   路由持久化固定到可达网关（优先 VRRP 虚拟网关 fe80::200:5eff:fe00:102，metric 10），
+#   写 IPV6 FIX/WARN/DOWN 日志后按原流程继续。
+#   背景（2026-12 实测）：校园网会同时下发两个 RA 默认网关，其中一个物理网关
+#   fe80::1c:da46:c41:2（MAC 8C-1C-DA-46-0C-41）转发面时好时坏/常坏；两条路由同 metric 时
+#   Windows 按目的地址哈希分流，约一半目标不通（Tailscale 打洞也会因此单向不通、退回 DERP）。
+#   注意：IgnoreDefaultRoutes=Enabled 在本机实测会连静态默认路由也一并忽略（除更具体前缀外
+#   IPv6 全部不可达），不能靠它，必须保持 Disabled。
 
 param(
     [switch]$Diag
@@ -470,6 +481,174 @@ function Repair-NetState([string]$ip) {
     }
 }
 
+# ============================================================
+# IPv6 连通性巡检（v1.10.0 新增）
+# ============================================================
+# 背景（2026-12 实测）：校园网 IPv6 会同时下发两个 RA 默认网关：
+#   正常：fe80::200:5eff:fe00:102（VRRP 虚拟网关，MAC 00-00-5E-00-01-02）
+#   故障：fe80::1c:da46:c41:2（物理网关，MAC 8C-1C-DA-46-0C-41，转发面时好时坏/常坏）
+# 两条路由 metric 相同，Windows 按“目的地址哈希”把不同目标分给不同网关，
+# 于是约一半目标不通（Tailscale 也会因此单向不通，打洞退回 DERP 中继）。
+# 对策：持久化一条指向可达网关的 ::/0 静态路由（metric 10）压过 RA 路由（metric 256）。
+# 注意：IgnoreDefaultRoutes=Enabled 在本机实测会连静态默认路由一起忽略，必须保持 Disabled。
+# 本巡检只在 IPv6 异常（部分目标通/全不通）时写日志并修复，正常时保持静默。
+
+$script:ipv6ProbeTargets = @('2400:3200::1', '2001:4860:4860::8888', '2606:4700:4700::1111')
+$script:ipv6VrrpGateway  = 'fe80::200:5eff:fe00:102'   # VRRP 虚拟网关（本校园网经验值）
+$script:ipv6BadGateway   = 'fe80::1c:da46:c41:2'       # 已知故障物理网关（转发面时好时坏）
+
+function Get-IPv6Link {
+    # 纯 .NET、不加载 NetTCPIP：找到承载 IPv6 的网卡（有全局地址或 IPv6 默认网关）
+    $best = [pscustomobject]@{ Name = ''; Index = 0; Addrs = @(); Gateways = @() }
+    $score = 0
+    try {
+        foreach ($n in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($n.OperationalStatus -ne 'Up') { continue }
+            if ($n.NetworkInterfaceType -eq 'Loopback') { continue }
+            $props = $n.GetIPProperties()
+            $gws = @()
+            foreach ($g in $props.GatewayAddresses) {
+                if ($g.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { continue }
+                $gws += ($g.Address.ToString() -replace '%.*$', '')
+            }
+            $v6 = @()
+            foreach ($u in $props.UnicastAddresses) {
+                if ($u.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { continue }
+                $a = $u.Address
+                if ($a.IsIPv6LinkLocal -or $a.IsIPv6Multicast -or $a.IsIPv6SiteLocal -or $a.IsIPv6Teredo) { continue }
+                $b = $a.GetAddressBytes()
+                if (($b[0] -band 0xFE) -eq 0xFC) { continue }   # ULA 不算公网 IPv6
+                $v6 += $a.ToString()
+            }
+            if ($v6.Count -eq 0 -and $gws.Count -eq 0) { continue }
+            $sc = 0
+            if ($v6.Count -gt 0) { $sc += 2 }
+            if ($gws.Count -gt 0) { $sc += 1 }
+            if ($sc -le $score) { continue }
+            $idx = 0
+            try { $idx = [int]$props.GetIPv6Properties().Index } catch { }
+            if ($idx -le 0) { continue }
+            $score = $sc
+            $best = [pscustomobject]@{ Name = $n.Name; Index = $idx; Addrs = @($v6); Gateways = @($gws | Select-Object -Unique) }
+        }
+    } catch { }
+    return $best
+}
+
+function Test-IPv6Targets {
+    # 并发 TCP 53 探测几个不同“哈希桶”的固定 IPv6 目标（不走 DNS、不走代理）
+    $items = @()
+    foreach ($t in $script:ipv6ProbeTargets) {
+        $o = [pscustomobject]@{ IP = $t; Client = $null; IAR = $null; State = 0 }   # 0=等待 1=通 2=失败
+        try {
+            $o.Client = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+            $o.IAR = $o.Client.BeginConnect($t, 53, $null, $null)
+        } catch { $o.State = 2 }
+        $items += $o
+    }
+    $deadline = (Get-Date).AddMilliseconds(1500)
+    while ((Get-Date) -lt $deadline) {
+        $pending = $false
+        foreach ($o in $items) {
+            if ($o.State -ne 0) { continue }
+            try {
+                if ($o.IAR.IsCompleted) {
+                    $o.Client.EndConnect($o.IAR)
+                    $o.State = 1
+                } else { $pending = $true }
+            } catch { $o.State = 2 }
+        }
+        if (-not $pending) { break }
+        Start-Sleep -Milliseconds 40
+    }
+    foreach ($o in $items) { if ($o.Client) { try { $o.Client.Close() } catch { } } }
+    $ok = @($items | Where-Object { $_.State -eq 1 })
+    $bad = @($items | Where-Object { $_.State -ne 1 } | ForEach-Object { $_.IP })
+    $summary = "$($ok.Count)/$($items.Count) 可达"
+    if ($bad.Count -gt 0) { $summary += "（不通: $($bad -join ', ')）" }
+    return [pscustomobject]@{ Total = $items.Count; OkCount = $ok.Count; Bad = $bad; Summary = $summary }
+}
+
+function Test-IPv6Gateway([string]$gw, [int]$ifIndex) {
+    # ping6 链路本地网关（需带 %接口索引）
+    if (-not $gw) { return $false }
+    $out = & ping.exe -6 -n 1 -w 1000 "$gw%$ifIndex" 2>$null
+    return (($out -join "`n") -match '(TTL=|时间[=<]|time[=<])')
+}
+
+function Repair-IPv6Route([int]$ifIndex, [string]$good) {
+    # 把 IPv6 默认路由持久化固定到可达网关；只动 ::/0，失败不影响 IPv4
+    try {
+        $ipif = Get-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        if ($ipif -and $ipif.IgnoreDefaultRoutes -eq 'Enabled') {
+            # 实测 Enabled 会连静态默认路由一起忽略（除更具体前缀外全不可达），必须关掉
+            Set-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv6 -IgnoreDefaultRoutes Disabled -ErrorAction SilentlyContinue
+            Write-Log "IPV6 ROUTE 检测到 IgnoreDefaultRoutes=Enabled（会连同静态默认路由一起忽略），已改回 Disabled"
+        }
+        $rs = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue)
+        # 同网关的旧条目（RA 学来的）会令 add 报“对象已存在”，先删掉它们；其它网关的 RA 路由留着当备选
+        foreach ($r in @($rs | Where-Object { $_.NextHop -eq $good })) {
+            & netsh.exe interface ipv6 delete route '::/0' $ifIndex $good 2>$null | Out-Null
+        }
+        & netsh.exe interface ipv6 add route '::/0' $ifIndex $good 'metric=10' 'store=persistent' 2>$null | Out-Null
+        & netsh.exe interface ipv6 delete destinationcache 2>$null | Out-Null
+        Start-Sleep -Milliseconds 400
+        $chk = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue |
+                 Where-Object { $_.NextHop -eq $good -and $_.RouteMetric -le 10 })
+        return ($chk.Count -gt 0)
+    } catch { return $false }
+}
+
+function Invoke-IPv6Watch {
+    $link = Get-IPv6Link
+    if (-not $link.Index) { return }
+    if ($link.Addrs.Count -eq 0 -and $link.Gateways.Count -eq 0) { return }   # 本机没在用 IPv6
+
+    $probe = Test-IPv6Targets
+    if ($probe.OkCount -eq $probe.Total) { return }   # 正常：不写日志
+
+    # ---- 异常：定位网关，能修就修（只在异常路径才加载 NetTCPIP）----
+    $routes = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceIndex $link.Index -ErrorAction SilentlyContinue)
+    $cands = @(@($routes | ForEach-Object { $_.NextHop }) + @($link.Gateways) | Where-Object { $_ } | Select-Object -Unique)
+    $good = ''
+    # 1) 候选里有已知 VRRP 虚拟网关 → 直接选它（本校园网经验：它稳定，物理网关时好时坏）
+    if ($cands -contains $script:ipv6VrrpGateway) { $good = $script:ipv6VrrpGateway }
+    # 2) 其它网关里挑 ping 得通的（跳过已知坏网关）
+    if (-not $good) {
+        foreach ($g in $cands) {
+            if ($g -eq $script:ipv6BadGateway) { continue }
+            if (Test-IPv6Gateway $g $link.Index) { $good = $g; break }
+        }
+    }
+    # 3) 候选里没有好网关（例如 VRRP 的 RA 路由被删、只剩坏网关）→ 直接试一下 VRRP VIP 是否可达
+    if (-not $good -and (Test-IPv6Gateway $script:ipv6VrrpGateway $link.Index)) { $good = $script:ipv6VrrpGateway }
+    if ($good -eq $script:ipv6BadGateway) { $good = '' }
+    if (-not $good) {
+        Write-LogOnce "IPV6 DOWN   $($probe.Summary)；无可用的 IPv6 网关（$($cands -join ', ') 均无响应），疑似校园网 IPv6 出口故障，本机不处理"
+        return
+    }
+
+    # 已经钉在好网关（metric<=10）却还是不通 → 上游故障，别反复折腾
+    $pinned = @($routes | Where-Object { $_.NextHop -eq $good -and $_.RouteMetric -le 10 })
+    if ($pinned.Count -gt 0) {
+        Write-LogOnce "IPV6 DOWN   $($probe.Summary)；默认路由已固定到 $good（metric $($pinned[0].RouteMetric)）仍不可达，疑似校园网 IPv6 出口故障，本机不处理"
+        return
+    }
+
+    $fixed = Repair-IPv6Route $link.Index $good
+    $after = $probe
+    for ($k = 0; $k -lt 6; $k++) {
+        Start-Sleep -Milliseconds 600
+        $after = Test-IPv6Targets
+        if ($after.OkCount -gt $probe.OkCount) { break }   # 路由已生效（至少不再全灭）就停
+    }
+    if ($after.OkCount -gt $probe.OkCount) {
+        Write-Log "IPV6 FIX    探测 $($probe.Summary) → 已将默认路由固定到 $good（metric 10，持久化），复测 $($after.Summary)"
+    } else {
+        Write-LogOnce "IPV6 WARN   IPv6 探测 $($probe.Summary)，已尝试固定默认路由到 $good（成功=$fixed），复测 $($after.Summary)，疑似校园网 IPv6 出口故障"
+    }
+}
+
 # ---------- 前置检查 ----------
 if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
     Write-Log 'ERROR      找不到 curl.exe（需 Windows 10 1803+ / Server 2019+）'
@@ -523,9 +702,23 @@ if ($Diag) {
     $code = Get-ProbeCode
     Write-Output ("探针结果        : $code   可信=" + $script:probeTrusted + "  明细=" + $script:lastProbe)
     Write-Output ("出口 IP         : " + (Get-EgressIP $cached))
+    $v6l = Get-IPv6Link
+    Write-Output ("IPv6 网卡       : " + $(if ($v6l.Index) { "$($v6l.Name)  ifIndex=$($v6l.Index)" } else { '未识别/未在用' }))
+    if ($v6l.Index) {
+        Write-Output ("IPv6 全局地址   : " + $(if ($v6l.Addrs.Count) { $v6l.Addrs -join ', ' } else { '无' }))
+        Write-Output ("IPv6 默认网关   : " + $(if ($v6l.Gateways.Count) { $v6l.Gateways -join ', ' } else { '无' }))
+        $r6 = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceIndex $v6l.Index -ErrorAction SilentlyContinue | Sort-Object RouteMetric)
+        Write-Output ("IPv6 默认路由   : " + $(if ($r6.Count) { ($r6 | ForEach-Object { "$($_.NextHop) metric=$($_.RouteMetric)" }) -join ' ; ' } else { '无' }))
+        $if6 = Get-NetIPInterface -InterfaceIndex $v6l.Index -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        Write-Output ("IgnoreDefaultRoutes: " + $(if ($if6) { $if6.IgnoreDefaultRoutes } else { '未知' }))
+        Write-Output ("IPv6 出网探测   : " + (Test-IPv6Targets).Summary)
+    }
     Write-Output '=================================================='
     exit 0
 }
+
+# ---------- IPv6 连通性巡检（v1.10.0）----------
+Invoke-IPv6Watch
 
 # ---------- 第一步：探测。在线就直接退出（绝大多数运行走这条最轻的路径）----------
 $code = Get-ProbeCode

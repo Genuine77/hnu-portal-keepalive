@@ -1,4 +1,4 @@
-﻿湖南大学 校园网自动保活 v1.0.7（Windows 版）
+﻿湖南大学 校园网自动保活 v1.10.0（Windows 版）
 ================================================
 
 怎么用
@@ -28,6 +28,13 @@ C:\ProgramData\HNU-Portal\
     pass.txt         密码
     keepalive.log    日志（仅掉线时写入）
 任务计划程序里的任务名：HNU Portal Keepalive
+
+关于 IPv6（v1.10.0 新增）
+------------------------
+Windows 版每次检测时会顺带看一眼 IPv6 是否通（不增加常驻进程）。
+如果遇到校园网双默认网关导致部分 IPv6 目标不通，会自动把 IPv6 默认路由固定到
+可用网关（VRRP 虚拟网关，持久化为 metric 10），并在日志记一行 IPV6 FIX；
+正常时不写日志。手动排查可用 windows/tools/ipv6-doctor.bat。
 
 注意
 ----
